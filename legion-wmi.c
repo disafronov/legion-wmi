@@ -58,12 +58,15 @@ struct legion_nvda0820_npcf_arg3 {
 	bool part5;
 };
 
-static void legion_wmi_notify(u32 value, void *context)
+static void legion_wmi_notify(union acpi_object *data, void *context)
 {
 	// wmi notification handler left unimplemented
 	// would likely make an ACPI call here
 
-	pr_warn("LEGION WMI: something has happened. Value %d", value);
+	if (data && data->type == ACPI_TYPE_INTEGER)
+		pr_warn("LEGION WMI: something has happened. Value %llu", data->integer.value);
+	else
+		pr_warn("LEGION WMI: something has happened.");
 }
 
 static int legion_wmi_perform_query(struct wmi_device *wdev,
@@ -317,4 +320,4 @@ MODULE_DEVICE_TABLE(wmi, legion_wmi_id_table);
 MODULE_DESCRIPTION("Lenovo Legion WMI Driver");
 MODULE_AUTHOR("Adnan Pri <adnan.pri@gmail.com>");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("0.1");
+MODULE_VERSION("0.1.1");
