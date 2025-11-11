@@ -58,12 +58,15 @@ struct legion_nvda0820_npcf_arg3 {
 	bool part5;
 };
 
-static void legion_wmi_notify(u32 value, void *context)
+static void legion_wmi_notify(union acpi_object *data, void *context)
 {
 	// wmi notification handler left unimplemented
 	// would likely make an ACPI call here
 
-	pr_warn("LEGION WMI: something has happened. Value %d", value);
+	if (data)
+		pr_warn("LEGION WMI: notification received, type=%u", data->type);
+	else
+		pr_warn("LEGION WMI: notification received, data is NULL");
 }
 
 static int legion_wmi_perform_query(struct wmi_device *wdev,
@@ -107,9 +110,6 @@ static ssize_t acpi_proc_write( struct file *filp, const char __user *buff,
     size_t len, loff_t *data )
 {
     char input[2 * BUFFER_SIZE] = { '\0' };
-    union acpi_object *args;
-    int nargs, i;
-    char *method;
 
     if (len > sizeof(input) - 1) {
         printk(KERN_ERR "legion_acpi_call: Input too long! (%lu)\n", len);
@@ -120,8 +120,9 @@ static ssize_t acpi_proc_write( struct file *filp, const char __user *buff,
         return -EFAULT;
     }
     input[len] = '\0';
-    if (input[len-1] == '\n')
+    if (input[len-1] == '\n') {
         input[len-1] = '\0';
+    }
 
 	pr_warn("legion_acpi_call: procfs write is %s", input);
 
@@ -146,9 +147,9 @@ static ssize_t acpi_proc_write( struct file *filp, const char __user *buff,
 		};
 
 		u32 prod_id;
-		acpi_status ret;
+		int ret;
 
-		ret = legion_wmi_query_integer(legion_device, LEGION_WMI_GAMEZONE_SET_SMARTFANMODE, &in, &prod_id);
+		ret = legion_wmi_query_integer(legion_device, LEGION_WMI_GAMEZONE_METHOD, &in, &prod_id);
 		if (ret == 0) {
 			dev_info(&legion_device->dev, "Integer query result is %d", prod_id);
 		} else {
@@ -255,15 +256,11 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 
 	int err;
 
-	err = wmi_install_notify_handler(LEGION_WMI_FAN_MODE_EVENT_GUID,
-		legion_wmi_notify, NULL);
-	if (ACPI_FAILURE(err)) {
-		if (err == AE_ALREADY_ACQUIRED)
-			dev_warn(&wdev->dev, "AE_ALREADY_ACQUIRED");
-
+	err = wmi_install_notify_handler(LEGION_WMI_FAN_MODE_EVENT_GUID, legion_wmi_notify, NULL);
+	if (err) {
 		dev_warn(&wdev->dev, "Unable to setup WMI notify handler. err: %d\n", err);
 	} else {
-		dev_info(&wdev->dev, "Successfully registered wmi notify handler.\n");
+		dev_info(&wdev->dev, "Successfully registered WMI notify handler.\n");
 	}
 
 	legion_device = wdev;
@@ -290,7 +287,7 @@ static void legion_wmi_remove(struct wmi_device *wdev) {
 	int err;
 
 	err = wmi_remove_notify_handler(LEGION_WMI_FAN_MODE_EVENT_GUID);
-	if (ACPI_FAILURE(err)) {
+	if (err) {
 		dev_warn(&wdev->dev, "Unable to REMOVE WMI notify handler. err: %d\n", err);
 	}
 

@@ -28,8 +28,6 @@ extern struct proc_dir_entry *acpi_root_dir;
 
 static char result_buffer[BUFFER_SIZE];
 
-static u8 temporary_buffer[BUFFER_SIZE];
-
 static size_t get_avail_bytes(void) {
     return BUFFER_SIZE - strlen(result_buffer);
 }
@@ -94,28 +92,3 @@ static int acpi_result_to_string(union acpi_object *result) {
 @param argc     The number of parameters
 @param argv     A pre-allocated array of arguments of type acpi_object
 */
-static void do_acpi_eval(const char * path)
-{
-    acpi_status status;
-    acpi_handle handle;
-    struct acpi_object_list arg;
-    struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
-
-    printk(KERN_INFO "acpi_call: Evaluating %s\n", path);
-
-    // call the path
-    status = acpi_evaluate_object(NULL, path, NULL, &buffer);
-    if (ACPI_FAILURE(status))
-    {
-        snprintf(result_buffer, BUFFER_SIZE, "Error: %s", acpi_format_exception(status));
-        printk(KERN_ERR "acpi_call: Path call failed: %s\n", result_buffer);
-        return;
-    }
-
-    // reset the result buffer
-    *result_buffer = '\0';
-    acpi_result_to_string(buffer.pointer);
-    kfree(buffer.pointer);
-
-    printk(KERN_INFO "acpi_call: Call successful: %s\n", result_buffer);
-}
