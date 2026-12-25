@@ -1,3 +1,17 @@
+legion-wmi-power (0.2.0) unstable; urgency=medium
+
+  * 0.2.0 (2026-12-25)
+  * Features
+  * add Debian DKMS packaging rules (739ffc6)
+  * add platform_profile power management support (265ad66)
+  * Bug Fixes
+  * audit platform_profile integration and device lifetime (c474067)
+  * clarify notify conflict logging and in-tree driver notes (e12288b)
+  * package DKMS sources without building or installing kernel module (3272646)
+  * reserve procfs ownership across probe and teardown (588934a)
+
+ -- Dmitrii Safronov <dhameoelin@gmail.com>  Fri, 25 Dec 2026 19:28:29 +0000
+
 legion-wmi-power (0.3.1) unstable; urgency=medium
 
   * Initial Debian packaging.
