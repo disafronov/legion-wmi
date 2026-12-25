@@ -94,18 +94,23 @@ and the module was built cleanly with `make W=1` against Linux 7.3.11 headers
 (GCC 16.2, no warnings).
 
 Linux 6.17 and newer also include the in-tree `lenovo-wmi-gamezone` driver,
-which claims the same GameZone WMI GUID and provides `platform_profile`
-support. If it is built-in or loaded first, this out-of-tree driver cannot bind
-the WMI device. Check:
+which targets the same GameZone WMI GUID and provides `platform_profile`
+support. On some machines (for example Legion 7 16ITHG6) the in-tree driver
+may be present but not bind to `887B54E3-DDDC-4B2C-8B88-68A26A8835D0`; in that
+case this out-of-tree module is still needed.
+
+If the in-tree driver does bind first, this module cannot claim the same WMI
+device. Check which driver owns the GUID:
 
 ```bash
 readlink -f /sys/bus/wmi/devices/887B54E3-DDDC-4B2C-8B88-68A26A8835D0/driver
 ```
 
-Use either the in-tree driver or this module; to use this module on 6.17+
-disable or blacklist `lenovo-wmi-gamezone`. Kernel 6.14+ supports multiple
-`platform_profile` providers as separate `platform-profile-N` class devices;
-the legacy `/sys/firmware/acpi/platform_profile` interface aggregates them.
+Use either the in-tree driver or this module. If you need this module on a
+machine where in-tree `lenovo-wmi-gamezone` binds, disable or blacklist
+`lenovo-wmi-gamezone`. Kernel 6.14+ supports multiple `platform_profile`
+providers as separate `platform-profile-N` class devices; the legacy
+`/sys/firmware/acpi/platform_profile` interface aggregates them.
 
 ## Firmware behavior and limitations
 
@@ -131,8 +136,9 @@ the legacy `/sys/firmware/acpi/platform_profile` interface aggregates them.
 ## Validation on Legion 7 16ITHG6
 
 Run on the physical laptop (these checks cannot be completed in a container or
-CI without the hardware). Use a Linux 6.14-6.16 kernel, or on 6.17+ make sure
-the in-tree `lenovo-wmi-gamezone` driver is not bound.
+CI without the hardware). Confirm that the in-tree `lenovo-wmi-gamezone` driver
+is not bound to the GameZone GUID on this machine; if it is bound, unload or
+blacklist it before testing this module.
 
 ```bash
 # 1. Build and check warnings
