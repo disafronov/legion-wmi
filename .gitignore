@@ -9,3 +9,5 @@
 !/Makefile
 !/procfs.c
 !/README.md
+!/.github/
+!/.github/**
