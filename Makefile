@@ -11,6 +11,19 @@ EXTRA_CFLAGS += -O2
 
 ccflags-y += -D__CHECK_ENDIAN__
 
+# Derive the module version from the Debian release metadata.
+# Direct builds read debian/changelog; packaged DKMS sources only ship
+# dkms.conf with PACKAGE_VERSION substituted by dh_dkms.
+PKG_VERSION_CHANGELOG := $(shell sed -n '1s/^[^(]*(\([^)]*\)).*/\1/p' debian/changelog 2>/dev/null)
+PKG_VERSION_DKMS := $(shell sed -n 's/^PACKAGE_VERSION="\([^#][^"]*\)"$$/\1/p' dkms.conf 2>/dev/null)
+PKG_VERSION := $(strip $(if $(PKG_VERSION_CHANGELOG),$(PKG_VERSION_CHANGELOG),$(PKG_VERSION_DKMS)))
+
+ifeq ($(PKG_VERSION),)
+$(error Cannot determine module version from debian/changelog or dkms.conf)
+endif
+
+ccflags-y += -DLEGION_WMI_POWER_VERSION=\"$(PKG_VERSION)\"
+
 # 
 
 .PHONY: default

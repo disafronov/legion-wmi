@@ -525,7 +525,15 @@ module_wmi_driver(legion_wmi_driver);
 
 MODULE_DEVICE_TABLE(wmi, legion_wmi_id_table);
 
+/*
+ * The Makefile derives the module version from the Debian release metadata
+ * (debian/changelog or the substituted dkms.conf) and passes it here.
+ */
+#ifndef LEGION_WMI_POWER_VERSION
+#error "LEGION_WMI_POWER_VERSION must be defined by the build system"
+#endif
+
 MODULE_DESCRIPTION("Lenovo Legion WMI power profile driver");
 MODULE_AUTHOR("Adnan Pri <adnan.pri@gmail.com>");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("0.3.1");
+MODULE_VERSION(LEGION_WMI_POWER_VERSION);

@@ -35,9 +35,3 @@ legion-wmi-power (0.2.0) unstable; urgency=medium
   * reserve procfs ownership across probe and teardown (588934a)
 
  -- Dmitrii Safronov <dhameoelin@gmail.com>  Fri, 25 Dec 2026 19:28:29 +0000
-
-legion-wmi-power (0.3.1) unstable; urgency=medium
-
-  * Initial Debian packaging.
-
- -- Dmitrii Safronov <dhameoelin@gmail.com>  Thu, 25 Dec 2026 18:00:00 +0000
