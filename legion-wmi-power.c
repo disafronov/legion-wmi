@@ -472,12 +472,12 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 	status = wmi_install_notify_handler(LEGION_WMI_FAN_MODE_EVENT_GUID,
 					    legion_wmi_notify, priv);
 	if (ACPI_FAILURE(status)) {
-		if (status == AE_ALREADY_ACQUIRED)
-			dev_warn(&wdev->dev, "AE_ALREADY_ACQUIRED\n");
-
 		dev_warn(&wdev->dev,
-			 "Unable to setup WMI notify handler: %s (%u)\n",
-			 acpi_format_exception(status), (u32)status);
+			 "Unable to setup WMI notify handler (GUID %s): %s (%u)%s\n",
+			 LEGION_WMI_FAN_MODE_EVENT_GUID,
+			 acpi_format_exception(status), (u32)status,
+			 status == AE_ALREADY_ACQUIRED ?
+				" - GUID already acquired by another driver" : "");
 	} else {
 		priv->notify_installed = true;
 		dev_info(&wdev->dev,
