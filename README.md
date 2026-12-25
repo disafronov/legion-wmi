@@ -104,39 +104,61 @@ fi
 ## Debian package (DKMS)
 
 The `legion-wmi-power-dkms` Debian package installs the DKMS sources and uses
-`dkms` from its maintainer scripts to build and install the module for
-installed kernels.
+the generated `dh_dkms` maintainer-script blocks to add, build, install and
+remove the module through DKMS. The package's own maintainer-script logic owns
+live module activation/deactivation and `power-profiles-daemon` (PPD) refresh;
+it does not call `dkms` or replay `common.postinst`, matching the upstream
+DKMS packaging contract.
 
 Package lifecycle behavior:
 
-- `configure` (fresh install or upgrade): DKMS builds and installs the module.
-  If `legion-wmi-power` is already loaded, it is unloaded first and the newly
-  installed module is loaded for the running kernel, so the running module
-  matches the installed files. PPD is restarted only after this load attempt
-  has settled (including after a failed load, so it does not keep a stale
-  provider).
-- `remove`: the loaded module is unloaded before DKMS removes its files, then
-  PPD is restarted after the `platform_profile` provider is gone.
+- `configure` (fresh install or upgrade): the generated `dh_dkms` configure
+  step builds/installs the module through DKMS. The package then unloads any
+  still-loaded module (including upgrades from versions whose prerm did not
+  unload it and repeated configure attempts) and loads the newly installed
+  module for the running kernel. PPD is restarted only after this attempt,
+  including after a failed load, so it does not keep a stale provider.
+- `remove`: the loaded module is unloaded before the generated `dh_dkms` prerm
+  removes its DKMS files, then PPD is restarted after the `platform_profile`
+  provider is gone.
 - DKMS skips for the running kernel (kernel older than 6.14, required kernel
-  configuration disabled, missing kernel headers, or disabled autoinstall)
-  are not treated as configure failures: configure reports the skip and does
-  not try to load a module. A missing module despite DKMS reporting success,
-  a DKMS build failure and a `modprobe` failure still fail configure.
+  configuration disabled, missing kernel headers, or disabled autoinstall):
+  `common.postinst` exits successfully without installing a module. Configure
+  emits a notice, skips module activation and still refreshes PPD. A DKMS
+  build/install failure makes the generated configure step exit nonzero and
+  fails configure; a `modprobe` failure is reported explicitly and also fails
+  configure. (If a distribution configures `common.postinst` to ignore build
+  errors, it also returns success without a module and is consequently
+  reported as a skip notice rather than a second failure.)
 - A busy module is never force-unloaded. If unload fails, the package operation
   aborts with an error and leaves the loaded module and DKMS state unchanged;
   close processes using `/proc/acpi/legion_power_call` or the `platform_profile`
   device and retry.
-- dpkg error unwind (`abort-upgrade`, `abort-remove` and `abort-deconfigure`)
-  restores the previous provider when `prerm` had already unloaded the module
-  and removed its DKMS registration (for example on a failed upgrade, removal
-  or deconfigure): it re-registers/builds the package's DKMS version from
-  `/usr/src`, reloads the module and restarts PPD. If `prerm` failed before
-  unloading, the loaded module and PPD are left untouched. A failed
-  `prerm upgrade` aborts the upgrade (`failed-upgrade` exits nonzero) so this
-  rollback can restore the previous state.
+- dpkg error unwind (`abort-upgrade`, `abort-remove`, `abort-deconfigure`):
+  if prerm failed before unloading, the live module and PPD are left untouched.
+  If prerm had unloaded the module and its file is still installed, the abort
+  handler reloads it and refreshes PPD. If the generated `dh_dkms` prerm
+  already removed the module file and DKMS registration, the abort handler
+  refreshes PPD so it drops the stale provider and exits with an explicit
+  error; run `dpkg --configure legion-wmi-power-dkms` to rebuild and reload
+  the module through the normal configure path. A failed `prerm upgrade`
+  exits nonzero in `failed-upgrade` so dpkg performs this error unwind
+  instead of continuing an upgrade with partial state.
+- Rollback limitations: the generated `dh_dkms` autoscripts have no `abort-*`
+  hooks, and upstream `PACKAGING.md` delegates the DKMS lifecycle to `dh_dkms`
+  and advises package maintainer scripts not to call `dkms`. This package
+  therefore does not replay DKMS commands during rollback. Upgrades from
+  released v0.2.6 or older run the old package's `postinst` during dpkg error
+  unwind, so the new rollback handlers cannot run there; the old package also
+  leaves the loaded module untouched, so the live provider remains active, but
+  its generated `dh_dkms` prerm may have removed DKMS registration. Reinstall
+  or reconfigure the package (`dpkg-reconfigure legion-wmi-power-dkms`) to
+  restore DKMS registration.
 - Failures are reported explicitly instead of being silently ignored:
-  - Missing module for the running kernel when DKMS did not report a skip:
-    configure fails and reports the missing module.
+  - A module that is not installed for the running kernel after a successful
+    generated `dh_dkms` configure step is reported as a DKMS skip notice; the
+    package does not claim a build failure that `common.postinst` did not
+    report.
   - Explicit Secure Boot signature rejection (`Key was rejected by service` or
     `Required key not available`): configure fails and reports the kernel
     rejection with signing guidance (see the next section). A generic

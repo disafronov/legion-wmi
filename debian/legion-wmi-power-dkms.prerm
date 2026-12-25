@@ -1,9 +1,15 @@
 #!/bin/sh
 set -e
 
+# Runtime marker read by postinst abort-* handlers: it records that this
+# prerm actually unloaded a live module before the generated dh_dkms block.
+unloaded_marker="/run/legion-wmi-power-prerm-unloaded"
+
 module_loaded() {
 	lsmod | grep -q '^legion_wmi_power[[:space:]]'
 }
+
+module_unloaded=0
 
 unload_module() {
 	module_loaded || return 0
@@ -16,25 +22,32 @@ unload_module() {
 		echo "The module is not force-unloaded." >&2
 		return "$unload_rc"
 	fi
+	module_unloaded=1
 }
 
 case "$1" in
 	remove|upgrade|deconfigure)
+		rm -f "$unloaded_marker"
 		# Unload before dh_dkms removes the module files. Otherwise removal
 		# leaves a loaded module and a stale platform_profile provider behind,
 		# and an upgrade keeps old module code loaded because modprobe is a
 		# no-op for an already-loaded module.
 		unload_module
+		if [ "$module_unloaded" -eq 1 ]; then
+			if ! : > "$unloaded_marker" 2>/dev/null; then
+				echo "WARNING: could not write $unloaded_marker; abort-* rollback may not detect the unloaded module." >&2
+			fi
+		fi
 		;;
 	failed-upgrade)
 		# The old prerm failed. Abort the upgrade so dpkg runs abort-upgrade
-		# and the old postinst restores the previous module, DKMS registration
-		# and PPD state. This includes failures after a successful unload,
-		# for example in the generated dh_dkms remove block.
+		# and the old postinst restores the live provider and PPD where the
+		# module file is still installed. This includes failures after a
+		# successful unload, for example in the generated dh_dkms block.
 		if module_loaded; then
 			echo "ERROR: cannot continue the upgrade while legion-wmi-power is loaded." >&2
 		else
-			echo "ERROR: the previous prerm failed during upgrade; aborting so the previous package can restore its module and provider." >&2
+			echo "ERROR: the previous prerm failed during upgrade; aborting so the previous package can restore its provider state." >&2
 		fi
 		exit 1
 		;;
