@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+	# Drop a stale platform_profile driver after the module goes away.
+	deb-systemd-invoke try-restart power-profiles-daemon.service >/dev/null || true
+fi

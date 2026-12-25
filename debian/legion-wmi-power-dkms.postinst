@@ -6,4 +6,8 @@ set -e
 if [ "$1" = "configure" ]; then
 	# DKMS builds and installs the module but does not load it.
 	modprobe legion-wmi-power || true
+	if [ -d /run/systemd/system ]; then
+		# PPD probes platform_profile only at startup.
+		deb-systemd-invoke try-restart power-profiles-daemon.service >/dev/null || true
+	fi
 fi
