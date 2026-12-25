@@ -1,0 +1,20 @@
+Source: legion-wmi-power
+Section: kernel
+Priority: optional
+Maintainer: Dmitrii Safronov <dhameoelin@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-dkms,
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/disafronov/legion-wmi-power
+
+Package: legion-wmi-power-dkms
+Architecture: all
+Depends:
+ dkms,
+ ${misc:Depends},
+Description: Lenovo Legion WMI power profile driver (DKMS)
+ Out-of-tree Linux kernel driver for Lenovo Legion power profile control
+ via WMI. It exposes thermal modes through the standard platform_profile
+ interface for integration with power-profiles-daemon.

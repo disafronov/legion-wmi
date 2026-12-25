@@ -3,11 +3,13 @@
 
 # ... except essential
 !/.gitignore
+!/.github/
+!/.github/**
+!/debian/
+!/debian/**
 !/dkms.conf
 !/legion-wmi-power.c
 !/LICENCE
 !/Makefile
 !/procfs.c
 !/README.md
-!/.github/
-!/.github/**
