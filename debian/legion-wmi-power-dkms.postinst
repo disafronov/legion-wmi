@@ -1,6 +1,11 @@
 #!/bin/sh
 set -e
 
+# Written by prerm only after it unloads a live module. The marker lets
+# abort-* distinguish a removed live provider from a kernel where the module
+# was never loaded (for example a DKMS skip).
+unloaded_marker="/run/legion-wmi-power-prerm-unloaded"
+
 module_loaded() {
 	lsmod | grep -q '^legion_wmi_power[[:space:]]'
 }
@@ -22,9 +27,17 @@ unload_module() {
 	fi
 }
 
-report_missing_module() {
-	echo "ERROR: legion-wmi-power is not installed for running kernel $(uname -r)." >&2
-	echo "DKMS reported success but the module file is missing; check /var/lib/dkms and the DKMS build log." >&2
+load_module() {
+	load_rc=0
+	load_err="$(modprobe legion-wmi-power 2>&1)" || load_rc=$?
+	if [ "$load_rc" -eq 0 ] && ! module_loaded; then
+		load_rc=1
+		load_err="modprobe reported success but legion_wmi_power is not loaded"
+	fi
+	if [ "$load_rc" -ne 0 ]; then
+		report_load_failure "$load_err"
+	fi
+	return "$load_rc"
 }
 
 report_load_failure() {
@@ -47,38 +60,6 @@ report_load_failure() {
 	esac
 }
 
-# After a successful DKMS configure step, a module that was not built for the
-# running kernel is an expected skip (BUILD_EXCLUSIVE kernel/config, missing
-# kernel headers, chroot, or disabled autoinstall), not a build failure.
-dkms_skipped_for_running_kernel() {
-	if [ -z "${DKMS_NAME:-}" ] || [ -z "${DKMS_VERSION:-}" ]; then
-		return 1
-	fi
-
-	status_rc=0
-	dkms_status="$(dkms status -m "$DKMS_NAME" -v "$DKMS_VERSION" -k "$(uname -r)" 2>/dev/null)" || status_rc=$?
-	if [ "$status_rc" -ne 0 ]; then
-		return 1
-	fi
-
-	case "$dkms_status" in
-		*": built"*|*": installed"*)
-			return 1
-			;;
-		*": added"*)
-			return 0
-			;;
-	esac
-	# Empty status is only an expected skip when DKMS autoinstall is disabled
-	# globally; otherwise the module is genuinely missing.
-	[ -f /etc/dkms/no-autoinstall ]
-}
-
-report_skipped_module() {
-	context="$1"
-	echo "NOTICE: DKMS did not build legion-wmi-power for running kernel $(uname -r) (unsupported kernel, disabled required kernel config, missing kernel headers, or disabled autoinstall); $context." >&2
-}
-
 restart_ppd() {
 	[ -d /run/systemd/system ] || return 0
 
@@ -95,70 +76,51 @@ restart_ppd() {
 	fi
 }
 
-restore_previous_provider() {
+restore_live_provider() {
 	if module_loaded; then
-		# prerm failed before unloading; keep the loaded module and PPD as is.
+		# prerm failed before unloading, so it exited before the generated
+		# dh_dkms block and the live provider and PPD state are unchanged.
+		# This does not assert anything about DKMS registration state.
+		rm -f "$unloaded_marker"
 		return 0
 	fi
 
-	if [ -z "${DKMS_NAME:-}" ] || [ -z "${DKMS_VERSION:-}" ] || [ -z "${DKMS_PACKAGE_NAME:-}" ]; then
-		echo "ERROR: cannot restore legion-wmi-power: DKMS metadata is missing." >&2
-		restart_ppd || true
-		return 1
-	fi
-
-	dkms_postinst=""
-	for dkms_candidate in /usr/lib/dkms/common.postinst "/usr/share/$DKMS_PACKAGE_NAME/postinst"; do
-		if [ -f "$dkms_candidate" ]; then
-			dkms_postinst="$dkms_candidate"
-			break
-		fi
-	done
-	if [ -z "$dkms_postinst" ]; then
-		echo "ERROR: cannot restore legion-wmi-power: DKMS postinst helper is missing." >&2
-		restart_ppd || true
-		return 1
+	was_unloaded=0
+	if [ -e "$unloaded_marker" ]; then
+		was_unloaded=1
+		rm -f "$unloaded_marker"
 	fi
 
 	restore_rc=0
-	restore_out="$("$dkms_postinst" "$DKMS_NAME" "$DKMS_VERSION" "/usr/share/$DKMS_PACKAGE_NAME" "" "" 2>&1)" || restore_rc=$?
-	if [ "$restore_rc" -ne 0 ]; then
-		if [ -n "$restore_out" ]; then
-			printf '%s\n' "$restore_out" >&2
+	if module_installed; then
+		# The module file is still installed (for example the generated
+		# dh_dkms removal failed before uninstalling it). Restore the live
+		# module and refresh PPD.
+		load_rc=0
+		load_module || load_rc=$?
+		if [ "$load_rc" -eq 0 ]; then
+			restart_ppd || return $?
+			return 0
 		fi
-		echo "ERROR: failed to restore the DKMS installation of legion-wmi-power/$DKMS_VERSION." >&2
-		restart_ppd || true
-		return "$restore_rc"
-	fi
-	if [ -n "$restore_out" ]; then
-		printf '%s\n' "$restore_out"
-	fi
-
-	if dkms_skipped_for_running_kernel; then
-		report_skipped_module "not reloading the module"
-		return 0
-	fi
-	if ! module_installed; then
-		report_missing_module
-		restart_ppd || true
-		return 1
+		restore_rc="$load_rc"
+	elif [ "$was_unloaded" -eq 1 ]; then
+		# The generated dh_dkms prerm uninstalled the module from DKMS. The
+		# upstream dh_dkms autoscripts have no abort-* hook to rebuild it,
+		# and PACKAGING.md delegates DKMS lifecycle to dh_dkms. Report the
+		# gap and let the regular configure path rebuild the module.
+		echo "ERROR: legion-wmi-power was unloaded during the aborted package operation, but its DKMS module is not installed for running kernel $(uname -r)." >&2
+		echo "The generated dh_dkms prerm removed the module files and has no rollback hook. Run 'dpkg --configure legion-wmi-power-dkms' to rebuild and load the module." >&2
+		restore_rc=1
+	else
+		# The module was not loaded before prerm (for example a DKMS skip),
+		# so no live provider was removed.
+		echo "NOTICE: legion-wmi-power is not loaded after the aborted package operation and no module is installed for running kernel $(uname -r); skipping module load." >&2
 	fi
 
-	load_rc=0
-	load_err="$(modprobe legion-wmi-power 2>&1)" || load_rc=$?
-	if [ "$load_rc" -eq 0 ] && ! module_loaded; then
-		load_rc=1
-		load_err="modprobe reported success but legion_wmi_power is not loaded"
-	fi
-	if [ "$load_rc" -ne 0 ]; then
-		report_load_failure "$load_err"
-		restart_ppd || true
-		return "$load_rc"
-	fi
-
-	restart_rc=0
-	restart_ppd || restart_rc=$?
-	return "$restart_rc"
+	# The provider is absent or could not be reloaded; refresh PPD so it does
+	# not keep a stale provider after prerm unloaded the module.
+	restart_ppd || true
+	return "$restore_rc"
 }
 
 postinst_action="$1"
@@ -185,6 +147,8 @@ trap cleanup_failed_configure EXIT
 
 case "$1" in
 	configure)
+		rm -f "$unloaded_marker"
+
 		# Make the loaded module match the newly built files. This also
 		# handles upgrades from versions whose prerm did not unload it and
 		# repeated configure attempts after a failure.
@@ -197,20 +161,15 @@ case "$1" in
 		fi
 
 		load_rc=0
-		if dkms_skipped_for_running_kernel; then
-			report_skipped_module "skipping module load"
-		elif ! module_installed; then
-			load_rc=1
-			report_missing_module
+		if module_installed; then
+			load_module || load_rc=$?
 		else
-			load_err="$(modprobe legion-wmi-power 2>&1)" || load_rc=$?
-			if [ "$load_rc" -eq 0 ] && ! module_loaded; then
-				load_rc=1
-				load_err="modprobe reported success but legion_wmi_power is not loaded"
-			fi
-			if [ "$load_rc" -ne 0 ]; then
-				report_load_failure "$load_err"
-			fi
+			# The generated dh_dkms configure step exited successfully but no
+			# module is installed for the running kernel. DKMS common.postinst
+			# reports build/install failures with a nonzero status; a zero
+			# status without a module is a DKMS skip (BUILD_EXCLUSIVE kernel or
+			# config, missing kernel headers, chroot or disabled autoinstall).
+			echo "NOTICE: DKMS did not install legion-wmi-power for running kernel $(uname -r); skipping module load." >&2
 		fi
 
 		# Restart PPD only after the provider state is settled, including when
@@ -224,9 +183,9 @@ case "$1" in
 		fi
 		;;
 	abort-upgrade|abort-remove|abort-deconfigure)
-		# dpkg error unwind after a prerm failure or a failed deconfigure:
-		# prerm may already have unloaded the module and removed its DKMS
-		# registration, so restore the previous provider and PPD state.
-		restore_previous_provider || exit $?
+		# dpkg error unwind after a prerm failure or a failed deconfigure.
+		# Restore the live provider and refresh PPD where the module file is
+		# still installed; otherwise report the upstream dh_dkms rollback gap.
+		restore_live_provider || exit $?
 		;;
 esac

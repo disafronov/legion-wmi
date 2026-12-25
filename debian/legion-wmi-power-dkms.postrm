@@ -1,6 +1,8 @@
 #!/bin/sh
 set -e
 
+unloaded_marker="/run/legion-wmi-power-prerm-unloaded"
+
 #DEBHELPER#
 
 restart_ppd() {
@@ -20,6 +22,10 @@ case "$1" in
 	remove)
 		# prerm unloaded the module before DKMS removed it, so the provider is
 		# gone by now; restart PPD only after that state is settled.
+		rm -f "$unloaded_marker"
 		restart_ppd
+		;;
+	purge)
+		rm -f "$unloaded_marker"
 		;;
 esac
