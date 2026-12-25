@@ -3,12 +3,24 @@
 #include <linux/printk.h>
 #include <linux/module.h>
 #include <linux/wmi.h>
+#include <linux/workqueue.h>
+#include <linux/err.h>
+#include <linux/platform_profile.h>
 // procfs stuff
 #include "procfs.c"
 
 // #define pr_fmt(fmt) KBUILD_MODNAME “: ” fmt
 
 struct wmi_device *legion_device;
+static struct device *legion_ppdev;
+
+static void legion_profile_notify_work_fn(struct work_struct *work)
+{
+	if (legion_ppdev)
+		platform_profile_notify(legion_ppdev);
+}
+
+static DECLARE_WORK(legion_profile_notify_work, legion_profile_notify_work_fn);
 
 #define LEGION_WMI_GAME_ZONE_GUID				"887B54E3-DDDC-4B2C-8B88-68A26A8835D0"
 #define LEGION_WMI_FAN_MODE_EVENT_GUID			"D320289E-8FEA-41E0-86F9-611D83151B5F"
@@ -48,15 +60,6 @@ struct legion_wmi_args_1i {
 	u32 arg1;
 };
 
-// ACPI stuff
-// weird 177 bit argument it seems -- refer to SSDT16
-struct legion_nvda0820_npcf_arg3 {
-	u64 part1;
-	u64 part2;
-	u32 part3;
-	u16 part4;
-	bool part5;
-};
 
 static void legion_wmi_notify(union acpi_object *data, void *context)
 {
@@ -67,6 +70,13 @@ static void legion_wmi_notify(union acpi_object *data, void *context)
 		pr_warn("LEGION WMI: something has happened. Value %llu", data->integer.value);
 	else
 		pr_warn("LEGION WMI: something has happened.");
+
+	/*
+	 * Fn+Q changes the thermal mode. Notify platform_profile from a work item
+	 * so we do not call potentially sleeping code from the WMI notify context.
+	 */
+	if (legion_ppdev)
+		schedule_work(&legion_profile_notify_work);
 }
 
 static int legion_wmi_perform_query(struct wmi_device *wdev,
@@ -103,6 +113,94 @@ static int legion_wmi_query_integer(struct wmi_device *wdev,
 	return ret;
 }
 
+static int legion_wmi_get_thermal_mode(struct wmi_device *wdev, u32 *mode)
+{
+	struct acpi_buffer in = { 0, NULL };
+
+	return legion_wmi_query_integer(wdev,
+					LEGION_WMI_GAMEZONE_GET_REAL_THERMAL_MODE,
+					&in, mode);
+}
+
+static int legion_wmi_platform_profile_probe(void *drvdata, unsigned long *choices)
+{
+	set_bit(PLATFORM_PROFILE_QUIET, choices);
+	set_bit(PLATFORM_PROFILE_BALANCED, choices);
+	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	return 0;
+}
+
+static int legion_wmi_platform_profile_get(struct device *dev,
+					   enum platform_profile_option *profile)
+{
+	struct wmi_device *wdev = dev_get_drvdata(dev);
+	u32 mode;
+	int ret;
+
+	ret = legion_wmi_get_thermal_mode(wdev, &mode);
+	if (ret)
+		return ret;
+
+	switch (mode) {
+	case 0x1:
+		*profile = PLATFORM_PROFILE_QUIET;
+		return 0;
+	case 0x2:
+		*profile = PLATFORM_PROFILE_BALANCED;
+		return 0;
+	case 0x3:
+		*profile = PLATFORM_PROFILE_PERFORMANCE;
+		return 0;
+	default:
+		/*
+		 * Firmware reports an unknown thermal mode. Fail explicitly
+		 * instead of guessing, so unexpected values are visible.
+		 */
+		dev_warn(&wdev->dev, "Unknown real thermal mode: %u\n", mode);
+		return -EINVAL;
+	}
+}
+
+static int legion_wmi_platform_profile_set(struct device *dev,
+					   enum platform_profile_option profile)
+{
+	struct wmi_device *wdev = dev_get_drvdata(dev);
+	struct legion_wmi_args_1i args = {};
+	const struct acpi_buffer in = {
+		.length = sizeof(args),
+		.pointer = &args,
+	};
+	u32 out;
+	int ret;
+
+	switch (profile) {
+	case PLATFORM_PROFILE_QUIET:
+		args.arg1 = 0x1;
+		break;
+	case PLATFORM_PROFILE_BALANCED:
+		args.arg1 = 0x2;
+		break;
+	case PLATFORM_PROFILE_PERFORMANCE:
+		args.arg1 = 0x3;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	ret = legion_wmi_query_integer(wdev, LEGION_WMI_GAMEZONE_SET_SMARTFANMODE,
+				       &in, &out);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+static const struct platform_profile_ops legion_platform_profile_ops = {
+	.probe = legion_wmi_platform_profile_probe,
+	.profile_get = legion_wmi_platform_profile_get,
+	.profile_set = legion_wmi_platform_profile_set,
+};
+
 
 /** procfs write callback. Called when writing into /proc/acpi/call.
 */
@@ -110,9 +208,6 @@ static ssize_t acpi_proc_write( struct file *filp, const char __user *buff,
     size_t len, loff_t *data )
 {
     char input[2 * BUFFER_SIZE] = { '\0' };
-    union acpi_object *args;
-    int nargs, i;
-    char *method;
 
     if (len > sizeof(input) - 1) {
         printk(KERN_ERR "legion_acpi_call: Input too long! (%lu)\n", len);
@@ -157,66 +252,6 @@ static ssize_t acpi_proc_write( struct file *filp, const char __user *buff,
 		} else {
 			dev_warn(&legion_device->dev, "Integer query failed with err: %d", ret);
 		}
-	}
-	else if (strcmp(input, "nvidia-npcf") == 0)
-	{
-		acpi_status status;
-		acpi_handle handle;
-		struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
-		const char *method = "\\_SB.NPCF.NPCF\0";
-
-		printk(KERN_INFO "legion_acpi_call: Calling %s\n", method);
-
-		// get the handle of the method, must be a fully qualified path
-		status = acpi_get_handle(NULL, (acpi_string) method, &handle);
-
-		if (ACPI_FAILURE(status))
-		{
-			snprintf(result_buffer, BUFFER_SIZE, "Error: %s", acpi_format_exception(status));
-			printk(KERN_ERR "legion_acpi_call: Cannot get handle: %s\n", result_buffer);
-			return len;
-		}
-
-		printk(KERN_INFO "legion_acpi_call: Handle acquisition successful: %d\n", status);
-
-		struct acpi_object_list	input;
-		union acpi_object 	in_params[4];
-
-		struct legion_nvda0820_npcf_arg3 arg3 = {
-			.part1 = 0x0,
-			.part2 = 0x0,
-			.part3 = 0x0,
-			.part4 = 0x0,
-			.part5 = 0x0
-		};
-
-		input.count = 4;
-		input.pointer = in_params;
-		in_params[0].type = ACPI_TYPE_INTEGER;
-		in_params[0].integer.value = 0x00;
-		in_params[1].type = ACPI_TYPE_INTEGER;
-		in_params[1].integer.value = 0x0200;
-		in_params[2].type = ACPI_TYPE_INTEGER;
-		in_params[2].integer.value = 0x02;
-		in_params[3].type = ACPI_TYPE_BUFFER;
-		in_params[3].buffer.length = sizeof(arg3);
-		in_params[3].buffer.pointer = (u8 *)&arg3;
-
-		// call the method
-		status = acpi_evaluate_object(handle, NULL, &input, &buffer);
-		if (ACPI_FAILURE(status))
-		{
-			snprintf(result_buffer, BUFFER_SIZE, "Error: %s", acpi_format_exception(status));
-			printk(KERN_ERR "legion_acpi_call: Method call failed: %s\n", result_buffer);
-			return len;
-		}
-
-		// reset the result buffer
-		*result_buffer = '\0';
-		acpi_result_to_string(buffer.pointer);
-		kfree(buffer.pointer);
-
-		printk(KERN_INFO "legion_acpi_call: Call successful: %s\n", result_buffer);
 	}
 
     return len;
@@ -271,7 +306,26 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 
 	legion_device = wdev;
 
-    struct proc_dir_entry *acpi_entry = proc_create("legion_call",
+	legion_ppdev = devm_platform_profile_register(&wdev->dev,
+						      "lenovo-legion-wmi-power",
+						      wdev,
+						      &legion_platform_profile_ops);
+	if (IS_ERR(legion_ppdev)) {
+		long reg_err = PTR_ERR(legion_ppdev);
+
+		legion_ppdev = NULL;
+		/*
+		 * Keep the WMI/procfs driver functional even when platform-profile
+		 * registration fails (e.g. another provider already registered).
+		 * Users lose native power-profiles-daemon integration, but existing
+		 * legion_power_call controls remain available.
+		 */
+		dev_warn(&wdev->dev,
+			 "Failed to register platform profile support, continuing without it: %ld\n",
+			 reg_err);
+	}
+
+    struct proc_dir_entry *acpi_entry = proc_create("legion_power_call",
                                                     0660,
                                                     acpi_root_dir,
                                                     &proc_acpi_operations);
@@ -282,7 +336,7 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
       return -ENOMEM;
     }
 
-    dev_info(&wdev->dev, "procfs entry at /proc/acpi/legion_call created.\n");
+    dev_info(&wdev->dev, "procfs entry at /proc/acpi/legion_power_call created.\n");
 
 	dev_info(&wdev->dev, "Probe is exiting.\n");
 
@@ -297,16 +351,20 @@ static void legion_wmi_remove(struct wmi_device *wdev) {
 		dev_warn(&wdev->dev, "Unable to REMOVE WMI notify handler. err: %d\n", err);
 	}
 
+	/* Stop notify work before devm tears down the platform_profile device. */
+	cancel_work_sync(&legion_profile_notify_work);
+	legion_ppdev = NULL;
+
 	legion_device = NULL;
 
-    remove_proc_entry("legion_call", acpi_root_dir);
+    remove_proc_entry("legion_power_call", acpi_root_dir);
 
     dev_info(&wdev->dev, "procfs entry removed\n");
 }
 
 static struct wmi_driver legion_wmi_driver = {
 	.driver = {
-		.name = "legion-wmi",
+		.name = "legion-wmi-power",
 	},
 	.id_table = legion_wmi_id_table,
 	.probe = legion_wmi_probe,
@@ -317,7 +375,7 @@ module_wmi_driver(legion_wmi_driver);
 
 MODULE_DEVICE_TABLE(wmi, legion_wmi_id_table);
 
-MODULE_DESCRIPTION("Lenovo Legion WMI Driver");
+MODULE_DESCRIPTION("Lenovo Legion WMI power profile driver");
 MODULE_AUTHOR("Adnan Pri <adnan.pri@gmail.com>");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("0.1.1");
+MODULE_VERSION("0.3.0");

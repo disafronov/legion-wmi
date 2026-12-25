@@ -4,7 +4,7 @@
 # ... except essential
 !/.gitignore
 !/dkms.conf
-!/legion-wmi.c
+!/legion-wmi-power.c
 !/LICENCE
 !/Makefile
 !/procfs.c
