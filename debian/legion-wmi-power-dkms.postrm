@@ -3,7 +3,23 @@ set -e
 
 #DEBHELPER#
 
-if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
-	# Drop a stale platform_profile driver after the module goes away.
-	deb-systemd-invoke try-restart power-profiles-daemon.service >/dev/null || true
-fi
+restart_ppd() {
+	[ -d /run/systemd/system ] || return 0
+
+	systemctl --quiet is-active power-profiles-daemon.service || return 0
+
+	restart_rc=0
+	restart_err="$(deb-systemd-invoke try-restart power-profiles-daemon.service 2>&1)" || restart_rc=$?
+	if [ "$restart_rc" -ne 0 ]; then
+		echo "WARNING: failed to restart power-profiles-daemon.service: $restart_err" >&2
+		echo "WARNING: run 'systemctl restart power-profiles-daemon.service' so PPD drops the removed platform_profile provider." >&2
+	fi
+}
+
+case "$1" in
+	remove)
+		# prerm unloaded the module before DKMS removed it, so the provider is
+		# gone by now; restart PPD only after that state is settled.
+		restart_ppd
+		;;
+esac
