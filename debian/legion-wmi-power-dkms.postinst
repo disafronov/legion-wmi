@@ -65,8 +65,13 @@ dkms_skipped_for_running_kernel() {
 		*": built"*|*": installed"*)
 			return 1
 			;;
+		*": added"*)
+			return 0
+			;;
 	esac
-	return 0
+	# Empty status is only an expected skip when DKMS autoinstall is disabled
+	# globally; otherwise the module is genuinely missing.
+	[ -f /etc/dkms/no-autoinstall ]
 }
 
 report_skipped_module() {
