@@ -1,0 +1,39 @@
+#!/bin/sh
+set -e
+
+module_loaded() {
+	lsmod | grep -q '^legion_wmi_power[[:space:]]'
+}
+
+unload_module() {
+	module_loaded || return 0
+
+	unload_rc=0
+	unload_err="$(rmmod legion_wmi_power 2>&1)" || unload_rc=$?
+	if [ "$unload_rc" -ne 0 ]; then
+		echo "ERROR: legion-wmi-power is loaded and could not be unloaded: $unload_err" >&2
+		echo "Close any process using /proc/acpi/legion_power_call or the platform_profile device, then retry the package operation." >&2
+		echo "The module is not force-unloaded." >&2
+		return "$unload_rc"
+	fi
+}
+
+case "$1" in
+	remove|upgrade|deconfigure)
+		# Unload before dh_dkms removes the module files. Otherwise removal
+		# leaves a loaded module and a stale platform_profile provider behind,
+		# and an upgrade keeps old module code loaded because modprobe is a
+		# no-op for an already-loaded module.
+		unload_module
+		;;
+	failed-upgrade)
+		# The old prerm failed. Do not continue unpacking new files while the
+		# module is still loaded and possibly busy.
+		if module_loaded; then
+			echo "ERROR: cannot continue the upgrade while legion-wmi-power is loaded." >&2
+			exit 1
+		fi
+		;;
+esac
+
+#DEBHELPER#

@@ -87,6 +87,123 @@ sudo make install
 The Makefile installs the module and runs `modprobe`/`depmod` targets as defined.
 Build with `make W=1` to enable extra kernel warnings.
 
+The manual Makefile targets do not manage the packaged lifecycle: `make install`
+does not unload an already-loaded module and does not restart
+`power-profiles-daemon`. For a managed install, upgrade and removal use the
+Debian package below, or reload the module and restart PPD manually after
+`make install`:
+
+```bash
+sudo modprobe -r legion-wmi-power
+sudo modprobe legion-wmi-power
+if systemctl is-active --quiet power-profiles-daemon.service; then
+	sudo systemctl restart power-profiles-daemon.service
+fi
+```
+
+## Debian package (DKMS)
+
+The `legion-wmi-power-dkms` Debian package installs the DKMS sources and uses
+`dkms` from its maintainer scripts to build and install the module for
+installed kernels.
+
+Package lifecycle behavior:
+
+- `configure` (fresh install or upgrade): DKMS builds and installs the module.
+  If `legion-wmi-power` is already loaded, it is unloaded first and the newly
+  installed module is loaded for the running kernel, so the running module
+  matches the installed files. PPD is restarted only after this load attempt
+  has settled (including after a failed load, so it does not keep a stale
+  provider).
+- `remove`: the loaded module is unloaded before DKMS removes its files, then
+  PPD is restarted after the `platform_profile` provider is gone.
+- A busy module is never force-unloaded. If unload fails, the package operation
+  aborts with an error and leaves the loaded module and DKMS state unchanged;
+  close processes using `/proc/acpi/legion_power_call` or the `platform_profile`
+  device and retry.
+- Failures are reported explicitly instead of being silently ignored:
+  - Missing module for the running kernel (for example missing
+    `linux-headers-$(uname -r)` or an unsupported kernel): configure fails and
+    reports that DKMS did not install the module.
+  - Secure Boot signature rejection: configure fails and reports the kernel
+    rejection with signing guidance (see the next section).
+  - `power-profiles-daemon` restart failure: configure fails with the command
+    output and a manual restart hint; during removal a warning is printed
+    because the package files are already gone.
+
+Recovery after a failed configure or upgrade: resolve the reported cause
+(close users of the module, install the matching kernel headers, or enroll a
+MOK key) and rerun:
+
+```bash
+sudo dpkg --configure -a
+# or retry the apt operation
+```
+
+The maintainer scripts are idempotent: a retried configure reloads the module
+and restarts PPD again; removal after a failed load still removes the DKMS
+registration and restarts PPD to settle the provider state.
+
+## Secure Boot and MOK signing
+
+With UEFI Secure Boot enabled, the kernel loads only modules signed by a key
+trusted by the firmware or an enrolled Machine Owner Key (MOK). Loading an
+unsigned or untrusted module fails with errors such as `Key was rejected by
+service` or `Operation not permitted`; the package postinst reports this
+explicitly and fails configuration instead of silently leaving the module
+unloaded.
+
+DKMS signs modules during `dkms build`/`dkms install` when the kernel was
+built with module signature support. Signing is configured in
+`/etc/dkms/framework.conf` or `/etc/dkms/framework.conf.d/*.conf`:
+
+```ini
+# Optional; defaults to the kernel's scripts/sign-file or kmodsign.
+# sign_file="/usr/src/linux-headers-$kernelver/scripts/sign-file"
+mok_signing_key="/var/lib/dkms/mok.key"
+mok_certificate="/var/lib/dkms/mok.pub"
+```
+
+On Debian (DKMS 3.2.2), if no key is configured, DKMS creates a self-signed
+key/certificate under `/var/lib/dkms/mok.key` and `/var/lib/dkms/mok.pub` when
+signing a module for a kernel built with module signing support. On Ubuntu/Mint,
+DKMS uses `/var/lib/shim-signed/mok/MOK.priv` and
+`/var/lib/shim-signed/mok/MOK.der` and can invoke `update-secureboot-policy`
+for enrollment. Check the actual paths in the `dkms build` output
+(`Signing key`, `Public certificate (MOK)`, `Sign command`).
+
+The signing certificate must also be enrolled in the firmware MOK list; DKMS
+signing alone is not enough. Inspect Secure Boot state, enroll the public
+certificate and confirm it in the MOK Manager after reboot:
+
+```bash
+sudo mokutil --sb-state
+sudo mokutil --import /var/lib/dkms/mok.pub   # or MOK.der on Ubuntu/Mint
+sudo reboot
+```
+
+Verify the signer and loaded module after enrollment and reboot:
+
+```bash
+modinfo -F signer legion-wmi-power
+modinfo -F version legion-wmi-power
+lsmod | grep '^legion_wmi_power '
+dmesg | grep -i 'legion\|module verification'
+sudo mokutil --list-enrolled
+cat /sys/class/platform-profile/platform-profile-*/name
+```
+
+If loading still reports a signature rejection, confirm that
+`mokutil --list-enrolled` contains the certificate matching `mok_certificate`
+and that Secure Boot is active (`mokutil --sb-state`), then rerun:
+
+```bash
+sudo dpkg --configure -a
+```
+
+Actual Secure Boot/MOK verification requires the target machine with Secure
+Boot enabled and cannot be completed in a container.
+
 ## Kernel compatibility
 
 Requires **Linux 6.14 or newer**. The driver uses the per-handler

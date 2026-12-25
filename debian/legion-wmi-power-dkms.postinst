@@ -1,13 +1,111 @@
 #!/bin/sh
 set -e
 
+module_loaded() {
+	lsmod | grep -q '^legion_wmi_power[[:space:]]'
+}
+
+unload_module() {
+	module_loaded || return 0
+
+	unload_rc=0
+	unload_err="$(rmmod legion_wmi_power 2>&1)" || unload_rc=$?
+	if [ "$unload_rc" -ne 0 ]; then
+		echo "ERROR: legion-wmi-power is loaded and could not be unloaded: $unload_err" >&2
+		echo "Close any process using /proc/acpi/legion_power_call or the platform_profile device, then run 'dpkg --configure -a'." >&2
+		echo "The module is not force-unloaded." >&2
+		return "$unload_rc"
+	fi
+}
+
+report_load_failure() {
+	load_error="$1"
+
+	if ! modinfo -n -k "$(uname -r)" legion-wmi-power >/dev/null 2>&1; then
+		echo "ERROR: legion-wmi-power is not installed for running kernel $(uname -r)." >&2
+		echo "DKMS did not build or install the module (missing linux-headers-$(uname -r) or unsupported kernel)." >&2
+	fi
+
+	case "$load_error" in
+		*"Key was rejected by service"*|*"Required key not available"*|*"Operation not permitted"*)
+			echo "ERROR: the kernel rejected legion-wmi-power while loading it (Secure Boot signature verification): $load_error" >&2
+			echo "Sign the module with a key enrolled in MOK (see README, Secure Boot) and run 'dpkg --configure -a'." >&2
+			;;
+		*)
+			echo "ERROR: failed to load legion-wmi-power: $load_error" >&2
+			;;
+	esac
+}
+
+restart_ppd() {
+	[ -d /run/systemd/system ] || return 0
+
+	# Restart only a running PPD: an inactive or absent service probes the
+	# current provider when it starts later.
+	systemctl --quiet is-active power-profiles-daemon.service || return 0
+
+	restart_rc=0
+	restart_err="$(deb-systemd-invoke try-restart power-profiles-daemon.service 2>&1)" || restart_rc=$?
+	if [ "$restart_rc" -ne 0 ]; then
+		echo "ERROR: failed to restart power-profiles-daemon.service: $restart_err" >&2
+		echo "Run 'systemctl restart power-profiles-daemon.service' after resolving the error." >&2
+		return "$restart_rc"
+	fi
+}
+
+postinst_action="$1"
+ppd_restart_done=0
+ppd_restart_skip=0
+
+cleanup_failed_configure() {
+	status=$?
+	trap - EXIT
+
+	if [ "$status" -ne 0 ] && [ "$postinst_action" = "configure" ] &&
+	   [ "$ppd_restart_done" -eq 0 ] && [ "$ppd_restart_skip" -eq 0 ]; then
+		# Provider state can change before a failure, for example when the old
+		# prerm unloaded the module and the DKMS build failed afterwards.
+		# Ensure PPD does not keep a stale provider; keep the original status.
+		restart_ppd || true
+	fi
+
+	exit "$status"
+}
+trap cleanup_failed_configure EXIT
+
 #DEBHELPER#
 
-if [ "$1" = "configure" ]; then
-	# DKMS builds and installs the module but does not load it.
-	modprobe legion-wmi-power || true
-	if [ -d /run/systemd/system ]; then
-		# PPD probes platform_profile only at startup.
-		deb-systemd-invoke try-restart power-profiles-daemon.service >/dev/null || true
-	fi
-fi
+case "$1" in
+	configure)
+		# Make the loaded module match the newly built files. This also
+		# handles upgrades from versions whose prerm did not unload it and
+		# repeated configure attempts after a failure.
+		unload_rc=0
+		unload_module || unload_rc=$?
+		if [ "$unload_rc" -ne 0 ]; then
+			# The old module is still loaded; leave PPD untouched.
+			ppd_restart_skip=1
+			exit "$unload_rc"
+		fi
+
+		load_rc=0
+		load_err="$(modprobe legion-wmi-power 2>&1)" || load_rc=$?
+		if [ "$load_rc" -eq 0 ] && ! module_loaded; then
+			load_rc=1
+			load_err="modprobe reported success but legion_wmi_power is not loaded"
+		fi
+		if [ "$load_rc" -ne 0 ]; then
+			report_load_failure "$load_err"
+		fi
+
+		# Restart PPD only after the provider state is settled, including when
+		# loading failed, so a stale provider is not kept across an upgrade.
+		ppd_restart_done=1
+		ppd_rc=0
+		restart_ppd || ppd_rc=$?
+
+		if [ "$load_rc" -ne 0 ] || [ "$ppd_rc" -ne 0 ]; then
+			exit 1
+		fi
+		;;
+esac
