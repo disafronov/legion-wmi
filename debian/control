@@ -12,7 +12,7 @@ Homepage: https://github.com/disafronov/legion-wmi-power
 Package: legion-wmi-power-dkms
 Architecture: all
 Depends:
- dkms,
+ dkms (>= 3.0.11),
  ${misc:Depends},
 Description: Lenovo Legion WMI power profile driver (DKMS)
  Out-of-tree Linux kernel driver for Lenovo Legion power profile control
