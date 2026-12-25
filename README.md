@@ -93,6 +93,15 @@ there. The APIs were checked against upstream headers from 6.14 through 7.4,
 and the module was built cleanly with `make W=1` against Linux 7.3.11 headers
 (GCC 16.2, no warnings).
 
+DKMS enforces the minimum kernel and required kernel configuration with
+`BUILD_EXCLUSIVE_KERNEL_MIN="6.14"` and
+`BUILD_EXCLUSIVE_CONFIG="CONFIG_ACPI CONFIG_ACPI_WMI CONFIG_ACPI_PLATFORM_PROFILE"`
+in `dkms.conf`. The kernel options may be built in (`=y`) or modular (`=m`).
+DKMS skips unsupported kernels and configurations with exit status 77, which
+package configure and `dkms autoinstall` handle as a skip rather than a build
+failure. The Debian package requires `dkms (>= 3.0.11)`, the first release with
+`BUILD_EXCLUSIVE_KERNEL_MIN` support.
+
 Linux 6.17 and newer also include the in-tree `lenovo-wmi-gamezone` driver,
 which targets the same GameZone WMI GUID and provides `platform_profile`
 support. On some machines (for example Legion 7 16ITHG6) the in-tree driver
