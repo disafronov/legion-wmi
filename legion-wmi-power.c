@@ -66,18 +66,24 @@ struct legion_wmi_args_1i {
 /*
  * Per-device state. The driver only supports one active instance because
  * /proc/acpi/legion_power_call is a single global procfs entry, but keeping
- * the Device data, work item and profile pointer together avoids stale
+ * the device data, work item and profile pointer together avoids stale
  * globals on probe failure or unbind.
  */
 struct legion_wmi_priv {
 	struct wmi_device *wdev;
 	struct device *ppdev;
+	struct proc_dir_entry *proc_entry;
 	struct work_struct notify_work;
 	bool notify_installed;
-	bool proc_created;
 };
 
 static DEFINE_MUTEX(legion_proc_lock);
+/*
+ * legion_owner reserves the single global procfs entry from before
+ * proc_create() until teardown has removed it. legion_active is the fully
+ * probed instance used by procfs read/write operations.
+ */
+static struct legion_wmi_priv *legion_owner;
 static struct legion_wmi_priv *legion_active;
 
 static void legion_profile_notify_work_fn(struct work_struct *work)
@@ -364,6 +370,16 @@ static void legion_wmi_teardown(struct legion_wmi_priv *priv)
 	if (priv->notify_installed) {
 		status = wmi_remove_notify_handler(LEGION_WMI_FAN_MODE_EVENT_GUID);
 		if (ACPI_FAILURE(status)) {
+			/*
+			 * wmi_remove_notify_handler() returns AE_OK after clearing
+			 * handler/handler_data under notify_lock, which serializes
+			 * with in-flight notify callbacks. It returns AE_NULL_ENTRY
+			 * when no handler is installed, and AE_ERROR only when the
+			 * GUID lookup fails before touching the handler (no WMI
+			 * device remains to dispatch to priv). A failure of
+			 * wmi_device_enable(false) is ignored by the WMI core and
+			 * does not keep the handler installed.
+			 */
 			dev_warn(&wdev->dev,
 				 "Unable to REMOVE WMI notify handler: %s (%u)\n",
 				 acpi_format_exception(status), (u32)status);
@@ -379,16 +395,20 @@ static void legion_wmi_teardown(struct legion_wmi_priv *priv)
 		legion_active = NULL;
 	mutex_unlock(&legion_proc_lock);
 
-	if (priv->proc_created) {
-		remove_proc_entry("legion_power_call", acpi_root_dir);
-		priv->proc_created = false;
+	if (priv->proc_entry) {
+		proc_remove(priv->proc_entry);
+		priv->proc_entry = NULL;
 	}
+
+	mutex_lock(&legion_proc_lock);
+	if (legion_owner == priv)
+		legion_owner = NULL;
+	mutex_unlock(&legion_proc_lock);
 }
 
 static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 {
 	struct legion_wmi_priv *priv;
-	struct proc_dir_entry *acpi_entry;
 	acpi_status status;
 	int err;
 
@@ -412,22 +432,23 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 	INIT_WORK(&priv->notify_work, legion_profile_notify_work_fn);
 
 	mutex_lock(&legion_proc_lock);
-	if (legion_active) {
+	if (legion_owner) {
 		mutex_unlock(&legion_proc_lock);
 		dev_warn(&wdev->dev,
 			 "Another legion-wmi-power device is already active\n");
 		return -EBUSY;
 	}
+	legion_owner = priv;
+	strscpy(result_buffer, "not called", sizeof(result_buffer));
 	mutex_unlock(&legion_proc_lock);
 
-	strscpy(result_buffer, "not called", sizeof(result_buffer));
-	acpi_entry = proc_create("legion_power_call", 0660,
-				 acpi_root_dir, &proc_acpi_operations);
-	if (!acpi_entry) {
+	priv->proc_entry = proc_create("legion_power_call", 0660,
+				       acpi_root_dir, &proc_acpi_operations);
+	if (!priv->proc_entry) {
 		dev_warn(&wdev->dev, "Couldn't create procfs entry\n");
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto err_teardown;
 	}
-	priv->proc_created = true;
 
 	priv->ppdev = devm_platform_profile_register(&wdev->dev,
 						     "lenovo-legion-wmi-power",
@@ -464,13 +485,6 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 	}
 
 	mutex_lock(&legion_proc_lock);
-	if (legion_active) {
-		mutex_unlock(&legion_proc_lock);
-		dev_warn(&wdev->dev,
-			 "Another legion-wmi-power device became active\n");
-		err = -EBUSY;
-		goto err_teardown;
-	}
 	legion_active = priv;
 	mutex_unlock(&legion_proc_lock);
 	dev_set_drvdata(&wdev->dev, priv);
