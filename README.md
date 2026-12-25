@@ -117,16 +117,32 @@ Package lifecycle behavior:
   provider).
 - `remove`: the loaded module is unloaded before DKMS removes its files, then
   PPD is restarted after the `platform_profile` provider is gone.
+- DKMS skips for the running kernel (kernel older than 6.14, required kernel
+  configuration disabled, missing kernel headers, or disabled autoinstall)
+  are not treated as configure failures: configure reports the skip and does
+  not try to load a module. A missing module despite DKMS reporting success,
+  a DKMS build failure and a `modprobe` failure still fail configure.
 - A busy module is never force-unloaded. If unload fails, the package operation
   aborts with an error and leaves the loaded module and DKMS state unchanged;
   close processes using `/proc/acpi/legion_power_call` or the `platform_profile`
   device and retry.
+- dpkg error unwind (`abort-upgrade`, `abort-remove` and `abort-deconfigure`)
+  restores the previous provider when `prerm` had already unloaded the module
+  and removed its DKMS registration (for example on a failed upgrade, removal
+  or deconfigure): it re-registers/builds the package's DKMS version from
+  `/usr/src`, reloads the module and restarts PPD. If `prerm` failed before
+  unloading, the loaded module and PPD are left untouched. A failed
+  `prerm upgrade` aborts the upgrade (`failed-upgrade` exits nonzero) so this
+  rollback can restore the previous state.
 - Failures are reported explicitly instead of being silently ignored:
-  - Missing module for the running kernel (for example missing
-    `linux-headers-$(uname -r)` or an unsupported kernel): configure fails and
-    reports that DKMS did not install the module.
-  - Secure Boot signature rejection: configure fails and reports the kernel
-    rejection with signing guidance (see the next section).
+  - Missing module for the running kernel when DKMS did not report a skip:
+    configure fails and reports the missing module.
+  - Explicit Secure Boot signature rejection (`Key was rejected by service` or
+    `Required key not available`): configure fails and reports the kernel
+    rejection with signing guidance (see the next section). A generic
+    `Operation not permitted` (EPERM) is reported as ambiguous and includes
+    conditional Secure Boot/lockdown guidance instead of being classified as
+    a definite signature rejection.
   - `power-profiles-daemon` restart failure: configure fails with the command
     output and a manual restart hint; during removal a warning is printed
     because the package files are already gone.
@@ -147,11 +163,15 @@ registration and restarts PPD to settle the provider state.
 ## Secure Boot and MOK signing
 
 With UEFI Secure Boot enabled, the kernel loads only modules signed by a key
-trusted by the firmware or an enrolled Machine Owner Key (MOK). Loading an
-unsigned or untrusted module fails with errors such as `Key was rejected by
-service` or `Operation not permitted`; the package postinst reports this
-explicitly and fails configuration instead of silently leaving the module
-unloaded.
+trusted by the firmware or an enrolled Machine Owner Key (MOK). Explicit
+signature rejection errors such as `Key was rejected by service` or
+`Required key not available` are reported as Secure Boot signature
+verification failures with signing guidance and fail configuration instead of
+silently leaving the module unloaded. A generic `Operation not permitted`
+(EPERM) during module loading is ambiguous: it may come from Secure Boot or
+kernel lockdown signature enforcement, or from another kernel module-loading
+restriction. The package reports it as EPERM with conditional guidance to
+check Secure Boot state and `dmesg` before assuming a signing problem.
 
 DKMS signs modules during `dkms build`/`dkms install` when the kernel was
 built with module signature support. Signing is configured in
