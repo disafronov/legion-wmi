@@ -62,6 +62,13 @@ echo "perf" | sudo tee /proc/acpi/legion_power_call
 Writes return an error when the WMI call fails or the command is unknown.
 A successful procfs write also notifies `platform_profile`.
 
+Earlier driver versions exposed `/proc/acpi/legion_call`; that path was
+renamed to `/proc/acpi/legion_power_call`. This procfs file is a manual/debug
+interface only. With native `platform_profile` support, userspace should use
+the sysfs profile interface instead of writing procfs, and legacy services
+such as `legion-power-management` profile bridge units should not be adapted
+to the new path.
+
 ## Build / install
 
 ```bash
@@ -82,7 +89,9 @@ Requires **Linux 6.14 or newer**. The driver uses the per-handler
 - `platform_profile_notify(struct device *)`
 
 These APIs are not present in 6.13 and earlier, so the module does not compile
-there. The APIs were checked against upstream headers from 6.14 through 7.4.
+there. The APIs were checked against upstream headers from 6.14 through 7.4,
+and the module was built cleanly with `make W=1` against Linux 7.3.11 headers
+(GCC 16.2, no warnings).
 
 Linux 6.17 and newer also include the in-tree `lenovo-wmi-gamezone` driver,
 which claims the same GameZone WMI GUID and provides `platform_profile`
