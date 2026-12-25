@@ -1,0 +1,95 @@
+---
+name: Debian
+
+"on":
+  pull_request:
+    branches:
+      - main
+      - rc
+  release:
+    types:
+      - published
+
+concurrency:
+  group: debian-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build
+    runs-on: ${{ vars.RUNNER_LABEL || (github.event.repository.private && vars.RUNNER_LABEL_PRIVATE) || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev devscripts equivs
+          sudo mk-build-deps \
+            --install \
+            --remove \
+            --tool 'apt-get -y --no-install-recommends' \
+            debian/control
+
+      - name: Validate release tag
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
+          version="${TAG#v}"
+          expected="${version/-rc./~rc.}"
+          actual="$(dpkg-parsechangelog -SVersion)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Expected $expected, got $actual"
+            exit 1
+          fi
+
+      - name: Build package
+        run: |
+          build_dir="$(mktemp -d "$RUNNER_TEMP/debian-build.XXXXXXXX")"
+          trap 'rm -rf -- "$build_dir"' EXIT
+          mkdir "$build_dir/source"
+          git archive HEAD | tar -x -C "$build_dir/source"
+          (cd "$build_dir/source" && dpkg-buildpackage -b -us -uc)
+          mkdir -p artifacts
+          cp "$build_dir"/*.deb artifacts/
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: debian-packages
+          path: artifacts/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ${{ vars.RUNNER_LABEL || (github.event.repository.private && vars.RUNNER_LABEL_PRIVATE) || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v8
+        with:
+          name: debian-packages
+          path: ${{ runner.temp }}/debian-packages-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Publish packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          PACKAGE_DIR: ${{ runner.temp }}/debian-packages-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          gh release upload "$TAG" "$PACKAGE_DIR"/*.deb \
+            --repo "$GITHUB_REPOSITORY"
