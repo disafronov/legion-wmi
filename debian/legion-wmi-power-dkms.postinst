@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "configure" ]; then
+	# DKMS builds and installs the module but does not load it.
+	modprobe legion-wmi-power || true
+fi

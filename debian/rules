@@ -13,6 +13,8 @@ override_dh_auto_install:
 
 override_dh_install:
 	dh_install Makefile legion-wmi-power.c procfs.c usr/src/legion-wmi-power-$(DEB_VERSION_UPSTREAM)/
+	install -D -m 0644 debian/legion-wmi-power.modules-load.conf \
+		debian/legion-wmi-power-dkms/usr/lib/modules-load.d/legion-wmi-power.conf
 
 override_dh_dkms:
 	dh_dkms -V $(DEB_VERSION_UPSTREAM)
