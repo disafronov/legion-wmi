@@ -7,6 +7,7 @@
 #include <linux/printk.h>
 #include <linux/proc_fs.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
@@ -21,12 +22,14 @@ extern struct proc_dir_entry *acpi_root_dir;
 
 #define LEGION_WMI_GAME_ZONE_GUID				"887B54E3-DDDC-4B2C-8B88-68A26A8835D0"
 /*
- * Smart Fan mode change event emitted by the GameZone interface on Fn+Q.
- * Mainline documentation also describes the Thermal Mode event
- * D320289E-8FEA-41E0-86F9-911D83151B5F; keep the legacy event used by
- * older Legion 6/7 firmware here.
+ * Legacy Legion 6/7 fan mode event (611D) and the Thermal Mode event
+ * documented by mainline Linux (911D). Both are emitted by the 16ITHG6
+ * DSDT on Fn+Q, while AC/battery EC queries emit only 911D. Either event
+ * GUID may be absent or already owned by another driver, so both are
+ * optional.
  */
 #define LEGION_WMI_FAN_MODE_EVENT_GUID			"D320289E-8FEA-41E0-86F9-611D83151B5F"
+#define LEGION_WMI_THERMAL_MODE_EVENT_GUID		"D320289E-8FEA-41E0-86F9-911D83151B5F"
 
 static const struct wmi_device_id legion_wmi_id_table[] = {
 	{ LEGION_WMI_GAME_ZONE_GUID, NULL },
@@ -66,15 +69,18 @@ struct legion_wmi_args_1i {
 /*
  * Per-device state. The driver only supports one active instance because
  * /proc/acpi/legion_power_call is a single global procfs entry, but keeping
- * the device data, work item and profile pointer together avoids stale
- * globals on probe failure or unbind.
+ * the device data, work item, profile pointer and per-GUID notification
+ * registrations together avoids stale globals on probe failure or unbind.
  */
 struct legion_wmi_priv {
 	struct wmi_device *wdev;
 	struct device *ppdev;
 	struct proc_dir_entry *proc_entry;
 	struct work_struct notify_work;
-	bool notify_installed;
+	spinlock_t notify_state_lock;
+	bool notify_enabled;
+	bool fan_mode_notify_installed;
+	bool thermal_mode_notify_installed;
 };
 
 static DEFINE_MUTEX(legion_proc_lock);
@@ -95,6 +101,23 @@ static void legion_profile_notify_work_fn(struct work_struct *work)
 		platform_profile_notify(priv->ppdev);
 }
 
+/*
+ * Queue a platform_profile notification if the provider is still registered.
+ * platform_profile_notify() acquires platform_profile's profile_lock, so it
+ * must not be called synchronously from profile_set() (which already holds
+ * that lock) or from the WMI notify callback. Serializing schedule_work()
+ * with the enabled flag lets teardown stop new work before cancel_work_sync().
+ */
+static void legion_wmi_schedule_notify(struct legion_wmi_priv *priv)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->notify_state_lock, flags);
+	if (priv->notify_enabled && priv->ppdev)
+		schedule_work(&priv->notify_work);
+	spin_unlock_irqrestore(&priv->notify_state_lock, flags);
+}
+
 static void legion_wmi_notify(union acpi_object *data, void *context)
 {
 	struct legion_wmi_priv *priv = context;
@@ -106,11 +129,13 @@ static void legion_wmi_notify(union acpi_object *data, void *context)
 		pr_warn("LEGION WMI: something has happened.\n");
 
 	/*
-	 * Fn+Q changes the thermal mode. Notify platform_profile from a work item
-	 * so we do not call potentially sleeping code from the WMI notify context.
+	 * 611D carries a Package payload while 911D carries an integer; neither
+	 * payload is authoritative because some firmware emits events before
+	 * updating the EC state. Notify from a work item so readers re-read the
+	 * effective mode through the 0x37 profile_get path.
 	 */
-	if (priv && priv->ppdev)
-		schedule_work(&priv->notify_work);
+	if (priv)
+		legion_wmi_schedule_notify(priv);
 }
 
 static int legion_wmi_perform_query(struct wmi_device *wdev, u32 method_id,
@@ -191,6 +216,41 @@ static int legion_wmi_set_thermal_mode(struct wmi_device *wdev, u32 mode)
 					&in, NULL);
 }
 
+/*
+ * SET_SMARTFANMODE is a void WMI method, so success only means the firmware
+ * accepted the ACPI call; on battery firmware may silently keep the previous
+ * effective mode. Read the effective mode back through 0x37 and log a
+ * mismatch. Queue a platform_profile notification when firmware kept a
+ * different mode, when readback fails, or when the caller asks unconditionally
+ * (procfs writes bypass power-profiles-daemon's own cache update). Never issue
+ * a compensating write here: firmware manages its own PABD restoration on
+ * AC/battery transitions.
+ */
+static void legion_wmi_reconcile_after_write(struct legion_wmi_priv *priv,
+					     u32 requested_mode,
+					     bool force_notify)
+{
+	u32 effective_mode;
+	bool notify = force_notify;
+	int ret;
+
+	ret = legion_wmi_get_thermal_mode(priv->wdev, &effective_mode);
+	if (ret) {
+		dev_warn(&priv->wdev->dev,
+			 "Failed to read back effective thermal mode after setting %u: %d\n",
+			 requested_mode, ret);
+		notify = true;
+	} else if (effective_mode != requested_mode) {
+		dev_info(&priv->wdev->dev,
+			 "Requested thermal mode %u, effective thermal mode is %u\n",
+			 requested_mode, effective_mode);
+		notify = true;
+	}
+
+	if (notify)
+		legion_wmi_schedule_notify(priv);
+}
+
 static int legion_wmi_platform_profile_probe(void *drvdata, unsigned long *choices)
 {
 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
@@ -268,6 +328,7 @@ static int legion_wmi_platform_profile_set(struct device *dev,
 		return ret;
 	}
 
+	legion_wmi_reconcile_after_write(priv, mode, false);
 	return 0;
 }
 
@@ -326,8 +387,7 @@ static ssize_t acpi_proc_write(struct file *filp, const char __user *buff,
 			dev_info(&priv->wdev->dev,
 				 "Thermal mode set request completed, WMI mode: %u\n",
 				 mode);
-			if (priv->ppdev)
-				platform_profile_notify(priv->ppdev);
+			legion_wmi_reconcile_after_write(priv, mode, true);
 		}
 	} else {
 		ret = -EINVAL;
@@ -362,32 +422,76 @@ static const struct proc_ops proc_acpi_operations = {
 	.proc_write	= acpi_proc_write,
 };
 
-static void legion_wmi_teardown(struct legion_wmi_priv *priv)
+static void legion_wmi_install_notify(struct legion_wmi_priv *priv,
+				      const char *guid, bool *installed)
 {
-	struct wmi_device *wdev = priv->wdev;
 	acpi_status status;
 
-	if (priv->notify_installed) {
-		status = wmi_remove_notify_handler(LEGION_WMI_FAN_MODE_EVENT_GUID);
-		if (ACPI_FAILURE(status)) {
-			/*
-			 * wmi_remove_notify_handler() returns AE_OK after clearing
-			 * handler/handler_data under notify_lock, which serializes
-			 * with in-flight notify callbacks. It returns AE_NULL_ENTRY
-			 * when no handler is installed, and AE_ERROR only when the
-			 * GUID lookup fails before touching the handler (no WMI
-			 * device remains to dispatch to priv). A failure of
-			 * wmi_device_enable(false) is ignored by the WMI core and
-			 * does not keep the handler installed.
-			 */
-			dev_warn(&wdev->dev,
-				 "Unable to REMOVE WMI notify handler: %s (%u)\n",
-				 acpi_format_exception(status), (u32)status);
-		}
-		priv->notify_installed = false;
+	if (!wmi_has_guid(guid)) {
+		dev_info(&priv->wdev->dev,
+			 "WMI notify GUID %s is not available; continuing without it\n",
+			 guid);
+		return;
 	}
 
-	/* Stop notify work before devm tears down the platform_profile device. */
+	status = wmi_install_notify_handler(guid, legion_wmi_notify, priv);
+	if (ACPI_FAILURE(status)) {
+		dev_warn(&priv->wdev->dev,
+			 "Unable to setup WMI notify handler (GUID %s): %s (%u)%s\n",
+			 guid, acpi_format_exception(status), (u32)status,
+			 status == AE_ALREADY_ACQUIRED ?
+				" - GUID already acquired by another driver" : "");
+		return;
+	}
+
+	*installed = true;
+	dev_info(&priv->wdev->dev,
+		 "Successfully registered wmi notify handler for GUID %s.\n", guid);
+}
+
+static void legion_wmi_remove_notify(struct legion_wmi_priv *priv,
+				     const char *guid, bool *installed)
+{
+	acpi_status status;
+
+	if (!*installed)
+		return;
+
+	status = wmi_remove_notify_handler(guid);
+	if (ACPI_FAILURE(status)) {
+		/*
+		 * wmi_remove_notify_handler() returns AE_OK after clearing
+		 * handler/handler_data under notify_lock, which serializes
+		 * with in-flight notify callbacks. It returns AE_NULL_ENTRY
+		 * when no handler is installed, and AE_ERROR only when the
+		 * GUID lookup fails before touching the handler (no WMI
+		 * device remains to dispatch to priv). A failure of the WMI
+		 * core's disable call is ignored and does not keep the handler
+		 * installed.
+		 */
+		dev_warn(&priv->wdev->dev,
+			 "Unable to REMOVE WMI notify handler (GUID %s): %s (%u)\n",
+			 guid, acpi_format_exception(status), (u32)status);
+	}
+	*installed = false;
+}
+
+static void legion_wmi_teardown(struct legion_wmi_priv *priv)
+{
+	unsigned long flags;
+
+	legion_wmi_remove_notify(priv, LEGION_WMI_FAN_MODE_EVENT_GUID,
+				 &priv->fan_mode_notify_installed);
+	legion_wmi_remove_notify(priv, LEGION_WMI_THERMAL_MODE_EVENT_GUID,
+				 &priv->thermal_mode_notify_installed);
+
+	/*
+	 * Prevent new work from profile_set()/procfs after this point, then
+	 * wait for any queued notification before devm removes ppdev.
+	 */
+	spin_lock_irqsave(&priv->notify_state_lock, flags);
+	priv->notify_enabled = false;
+	spin_unlock_irqrestore(&priv->notify_state_lock, flags);
 	cancel_work_sync(&priv->notify_work);
 
 	mutex_lock(&legion_proc_lock);
@@ -409,15 +513,9 @@ static void legion_wmi_teardown(struct legion_wmi_priv *priv)
 static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 {
 	struct legion_wmi_priv *priv;
-	acpi_status status;
 	int err;
 
 	dev_info(&wdev->dev, "Probe is starting.\n");
-
-	if (!wmi_has_guid(LEGION_WMI_FAN_MODE_EVENT_GUID)) {
-		dev_warn(&wdev->dev, "No known FAN MODE EVENT WMI GUID found\n");
-		return -ENODEV;
-	}
 
 	if (!wmi_has_guid(LEGION_WMI_GAME_ZONE_GUID)) {
 		dev_warn(&wdev->dev, "No known GAMEZONE WMI GUID found\n");
@@ -429,6 +527,8 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 		return -ENOMEM;
 
 	priv->wdev = wdev;
+	spin_lock_init(&priv->notify_state_lock);
+	priv->notify_enabled = true;
 	INIT_WORK(&priv->notify_work, legion_profile_notify_work_fn);
 
 	mutex_lock(&legion_proc_lock);
@@ -469,20 +569,14 @@ static int legion_wmi_probe(struct wmi_device *wdev, const void *context)
 			 reg_err);
 	}
 
-	status = wmi_install_notify_handler(LEGION_WMI_FAN_MODE_EVENT_GUID,
-					    legion_wmi_notify, priv);
-	if (ACPI_FAILURE(status)) {
+	legion_wmi_install_notify(priv, LEGION_WMI_FAN_MODE_EVENT_GUID,
+				  &priv->fan_mode_notify_installed);
+	legion_wmi_install_notify(priv, LEGION_WMI_THERMAL_MODE_EVENT_GUID,
+				  &priv->thermal_mode_notify_installed);
+	if (!priv->fan_mode_notify_installed &&
+	    !priv->thermal_mode_notify_installed)
 		dev_warn(&wdev->dev,
-			 "Unable to setup WMI notify handler (GUID %s): %s (%u)%s\n",
-			 LEGION_WMI_FAN_MODE_EVENT_GUID,
-			 acpi_format_exception(status), (u32)status,
-			 status == AE_ALREADY_ACQUIRED ?
-				" - GUID already acquired by another driver" : "");
-	} else {
-		priv->notify_installed = true;
-		dev_info(&wdev->dev,
-			 "Successfully registered wmi notify handler.\n");
-	}
+			 "No WMI notify handler installed; profile notifications are disabled\n");
 
 	mutex_lock(&legion_proc_lock);
 	legion_active = priv;

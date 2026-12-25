@@ -14,8 +14,16 @@ and desktop environment power controls can read and change the active mode.
 - Reads the current real thermal mode from WMI (`GET_REAL_THERMAL_MODE`,
   method `0x37`).
 - Sets thermal mode via WMI (`SET_SMARTFANMODE`, method `0x2C`).
-- Handles Fn+Q WMI events and notifies `platform_profile` so userspace sees
-  mode changes without polling.
+- Handles legacy 611D and mainline 911D WMI events (Fn+Q and AC/battery
+  transitions) and notifies `platform_profile` so userspace re-reads the
+  effective mode without polling.
+- After a successful profile write, reads the effective mode back through
+  `0x37` and queues a `platform_profile` notification when firmware kept a
+  different mode (or readback failed), so userspace reconciles silent
+  firmware fallback (for example, performance on battery). A successful procfs
+  write always queues a notification.
+- Never issues compensating WMI writes on AC/battery transitions; firmware
+  manages PABD fallback and restoration itself.
 
 ## Interfaces
 
@@ -131,13 +139,36 @@ providers as separate `platform-profile-N` class devices; the legacy
   The driver reports errors only when the ACPI/WMI call itself fails. Firmware
   may still ignore a mode change (for example, the Lenovo Legion 7 16ITHG6
   manual says performance mode is not available on battery); the driver does
-  not enforce AC/battery policy. Read `profile` back to observe the actual
-  state.
-- Fn+Q notifications use the legacy GameZone Smart Fan mode change event GUID
-  `D320289E-8FEA-41E0-86F9-611D83151B5F`. Mainline documentation also lists the
-  Thermal Mode event `...-911D...`; firmware variants differ, and the event can
-  arrive before the EC updates its mode, so consumers should tolerate an
-  initially stale read. Validate event delivery on the target machine.
+  not enforce AC/battery policy. After a successful write it reads `0x37`
+  back, logs a mismatch, and queues a `platform_profile` notification when the
+  effective mode differs (or readback fails), so `power-profiles-daemon`
+  re-reads the effective mode; procfs writes always queue a notification.
+  Read `profile` back to observe the actual state.
+- WMI notifications listen to both the legacy GameZone Fan Mode event GUID
+  `D320289E-8FEA-41E0-86F9-611D83151B5F` and the mainline Thermal Mode event
+  `D320289E-8FEA-41E0-86F9-911D83151B5F`. Either GUID may be absent or owned
+  by another driver; probe and profile I/O continue, and only notifications
+  are unavailable if neither handler can be installed.
+- On the available 16ITHG6 DSDTs (H1CN33WW and H1CN58WW), Fn+Q emits both
+  611D and 911D, while AC/battery EC queries emit only 911D. Event payloads
+  are not authoritative: 611D carries a Package, 911D carries an integer, and
+  some firmware emits the event before updating the EC state. The driver
+  ignores the payload and queues a notification so readers use the effective
+  `0x37` path.
+- Notification ordering: H1CN33WW emits 911D after updating SPMO/PABD on AC
+  transitions, while H1CN58WW `_Q37`/`_Q38` emit 911D before updating
+  SPMO/PABD in the same EC query. The driver queues work without an artificial
+  delay, so an early H1CN58WW event can still read the previous effective
+  mode; validate AC unplug/replug on the installed BIOS. Do not expect exactly
+  one notification per Fn+Q: both event GUIDs fire, and queued work is
+  coalesced but a work item that has already started can result in a second
+  notification.
+- `platform_profile_notify()` takes the kernel `platform_profile` mutex, which
+  is held while `profile_set` runs, so write and event notifications are
+  queued to a work item and delivered asynchronously after the write or event
+  callback returns. `power-profiles-daemon` blocks its sysfs monitor during
+  its own write and updates its cache on success, then re-reads the effective
+  profile when the notification arrives.
 - Changing the thermal mode through this driver only issues the GameZone WMI
   call. Do not assume CPU/GPU power limits or GPU TGP change as a result;
   measure those independently.
@@ -176,11 +207,60 @@ sudo sh -c 'echo invalid > /proc/acpi/legion_power_call'; echo "rc=$?"
 # Expected: valid commands return rc=0 and change profile; invalid returns
 # a non-zero shell error and an error in dmesg.
 
-# 4. Fn+Q notification (test every cycle and the first press after boot)
+# 4. WMI event availability and Fn+Q notification (test every cycle and the
+# first press after boot)
+ls /sys/bus/wmi/devices/ | grep -Ei \
+	'887B54E3-DDDC-4B2C-8B88-68A26A8835D0|D320289E-8FEA-41E0-86F9-(611D|911D)83151B5F'
 cat "$PP/profile"
-# Press Fn+Q, then immediately re-read; repeat for all three modes.
-# Also watch dmesg and udev events while pressing Fn+Q:
-dmesg -w | grep -i 'LEGION WMI'
+# In a second terminal, watch driver and userspace notification activity:
+dmesg -w | grep -E 'LEGION WMI|lenovo-legion-wmi-power'
+# Optional: watch sysfs/udev notifications instead of dmesg:
+# udevadm monitor --kernel --udev | grep -i platform_profile
+# Press Fn+Q, then immediately re-read; repeat for all three modes in both
+# directions and with rapid presses. Expected: profile changes, notifications
+# are delivered (one or more; both 611D and 911D may fire per press), and no
+# module reload is needed. Also confirm that probe succeeds if one event GUID
+# is absent or owned by another driver (dmesg reports which handlers were
+# installed).
+
+# 5. AC fallback and firmware restoration (with platform_profile/PPD active)
+echo performance | sudo tee "$PP/profile"
+cat "$PP/profile"; powerprofilesctl get
+# Unplug AC and wait for the EC query to finish:
+sleep 1
+cat "$PP/profile"; powerprofilesctl get
+# Expected on 16ITHG6: the effective profile and PPD report balanced after
+# unplug from performance (firmware clears SPMO, sets PABD and emits 911D).
+# Re-plug AC and wait:
+sleep 1
+cat "$PP/profile"; powerprofilesctl get
+# Expected: when firmware restores performance from PABD/SPMO, profile and
+# PPD report performance again without any driver compensating write. Check
+# H1CN58WW early-event ordering on the installed BIOS; if the reported profile
+# stays stale, record the BIOS version, dmesg and whether the event arrived
+# before the EC update instead of assuming a fixed delay.
+
+# 6. Silent firmware fallback on battery (write/readback)
+# Run on battery. The write may succeed while firmware keeps balanced:
+echo performance | sudo tee "$PP/profile"; echo "rc=$?"
+cat "$PP/profile"
+powerprofilesctl set performance; powerprofilesctl get
+# Expected on firmware that rejects performance on battery: write returns
+# success (or the firmware's error), dmesg logs the requested/effective
+# mismatch when readback differs, and the effective profile plus PPD
+# (after the queued notification arrives) report balanced rather than
+# performance. Repeat for low-power and balanced.
+
+# 7. Event/readback races
+# Alternate writes, reads and Fn+Q/AC transitions:
+for i in 1 2 3 4 5; do
+	echo low-power | sudo tee "$PP/profile" >/dev/null
+	cat "$PP/profile"
+	echo performance | sudo tee "$PP/profile" >/dev/null
+	cat "$PP/profile"
+done
+# Expected: after each write and after the final event, profile/PPD match the
+# actual effective mode (cat "$PP/profile"), with no driver errors in dmesg.
 ```
 
 Hardware validation items that require the physical laptop and cannot be
@@ -190,10 +270,20 @@ verified here:
   behavior; verify the actual EC mode (not only cached driver state).
 - Fn+Q in both directions and first press after boot; verify
   `platform_profile_notify` wakes consumers and that the reported profile
-  matches the LED/EC state.
-- Battery behavior: writing `performance` on battery. The vendor manual says
-  performance mode is unavailable on battery; record whether WMI returns an
-  error or the firmware silently keeps the previous mode.
+  matches the LED/EC state. Verify duplicate notifications are harmless to
+  PPD when both 611D and 911D fire for one press.
+- Battery behavior and write/readback: writing `performance` on battery. The
+  vendor manual says performance mode is unavailable on battery; record
+  whether WMI returns an error or the firmware silently keeps the previous
+  mode, and verify both `cat "$PP/profile"` and PPD reconcile to the effective
+  mode after the queued notification.
+- AC unplug/replug from performance (and from balanced): verify 911D delivery,
+  firmware fallback/restoration, PPD state, and the installed BIOS ordering
+  (H1CN33WW vs H1CN58WW evidence). Confirm no compensating WMI set is issued
+  on the event path.
+- Event handler ownership/availability: if the in-tree `lenovo-wmi-events`
+  driver or another driver owns 911D, or if 611D is absent, verify probe still
+  succeeds, profile I/O works, and dmesg reports the missing/occupied GUID.
 - If another `platform_profile` provider is active (for example from a desktop
   or vendor driver), verify both class devices report correctly and the
   intended provider is selected by userspace.
