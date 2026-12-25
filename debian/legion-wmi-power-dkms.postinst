@@ -5,6 +5,10 @@ module_loaded() {
 	lsmod | grep -q '^legion_wmi_power[[:space:]]'
 }
 
+module_installed() {
+	modinfo -n -k "$(uname -r)" legion-wmi-power >/dev/null 2>&1
+}
+
 unload_module() {
 	module_loaded || return 0
 
@@ -18,23 +22,56 @@ unload_module() {
 	fi
 }
 
+report_missing_module() {
+	echo "ERROR: legion-wmi-power is not installed for running kernel $(uname -r)." >&2
+	echo "DKMS reported success but the module file is missing; check /var/lib/dkms and the DKMS build log." >&2
+}
+
 report_load_failure() {
 	load_error="$1"
 
-	if ! modinfo -n -k "$(uname -r)" legion-wmi-power >/dev/null 2>&1; then
-		echo "ERROR: legion-wmi-power is not installed for running kernel $(uname -r)." >&2
-		echo "DKMS did not build or install the module (missing linux-headers-$(uname -r) or unsupported kernel)." >&2
-	fi
-
 	case "$load_error" in
-		*"Key was rejected by service"*|*"Required key not available"*|*"Operation not permitted"*)
+		*"Key was rejected by service"*|*"Required key not available"*|\
+		*"PKCS#7 signature not signed with a trusted key"*)
 			echo "ERROR: the kernel rejected legion-wmi-power while loading it (Secure Boot signature verification): $load_error" >&2
 			echo "Sign the module with a key enrolled in MOK (see README, Secure Boot) and run 'dpkg --configure -a'." >&2
+			;;
+		*"Operation not permitted"*)
+			echo "ERROR: the kernel refused to load legion-wmi-power (EPERM): $load_error" >&2
+			echo "This may be Secure Boot or kernel lockdown signature enforcement, or another kernel module-loading restriction." >&2
+			echo "If Secure Boot is enabled ('mokutil --sb-state'), sign the module with an enrolled MOK key (see README, Secure Boot); otherwise check dmesg for the kernel reason, then run 'dpkg --configure -a'." >&2
 			;;
 		*)
 			echo "ERROR: failed to load legion-wmi-power: $load_error" >&2
 			;;
 	esac
+}
+
+# After a successful DKMS configure step, a module that was not built for the
+# running kernel is an expected skip (BUILD_EXCLUSIVE kernel/config, missing
+# kernel headers, chroot, or disabled autoinstall), not a build failure.
+dkms_skipped_for_running_kernel() {
+	if [ -z "${DKMS_NAME:-}" ] || [ -z "${DKMS_VERSION:-}" ]; then
+		return 1
+	fi
+
+	status_rc=0
+	dkms_status="$(dkms status -m "$DKMS_NAME" -v "$DKMS_VERSION" -k "$(uname -r)" 2>/dev/null)" || status_rc=$?
+	if [ "$status_rc" -ne 0 ]; then
+		return 1
+	fi
+
+	case "$dkms_status" in
+		*": built"*|*": installed"*)
+			return 1
+			;;
+	esac
+	return 0
+}
+
+report_skipped_module() {
+	context="$1"
+	echo "NOTICE: DKMS did not build legion-wmi-power for running kernel $(uname -r) (unsupported kernel, disabled required kernel config, missing kernel headers, or disabled autoinstall); $context." >&2
 }
 
 restart_ppd() {
@@ -51,6 +88,72 @@ restart_ppd() {
 		echo "Run 'systemctl restart power-profiles-daemon.service' after resolving the error." >&2
 		return "$restart_rc"
 	fi
+}
+
+restore_previous_provider() {
+	if module_loaded; then
+		# prerm failed before unloading; keep the loaded module and PPD as is.
+		return 0
+	fi
+
+	if [ -z "${DKMS_NAME:-}" ] || [ -z "${DKMS_VERSION:-}" ] || [ -z "${DKMS_PACKAGE_NAME:-}" ]; then
+		echo "ERROR: cannot restore legion-wmi-power: DKMS metadata is missing." >&2
+		restart_ppd || true
+		return 1
+	fi
+
+	dkms_postinst=""
+	for dkms_candidate in /usr/lib/dkms/common.postinst "/usr/share/$DKMS_PACKAGE_NAME/postinst"; do
+		if [ -f "$dkms_candidate" ]; then
+			dkms_postinst="$dkms_candidate"
+			break
+		fi
+	done
+	if [ -z "$dkms_postinst" ]; then
+		echo "ERROR: cannot restore legion-wmi-power: DKMS postinst helper is missing." >&2
+		restart_ppd || true
+		return 1
+	fi
+
+	restore_rc=0
+	restore_out="$("$dkms_postinst" "$DKMS_NAME" "$DKMS_VERSION" "/usr/share/$DKMS_PACKAGE_NAME" "" "" 2>&1)" || restore_rc=$?
+	if [ "$restore_rc" -ne 0 ]; then
+		if [ -n "$restore_out" ]; then
+			printf '%s\n' "$restore_out" >&2
+		fi
+		echo "ERROR: failed to restore the DKMS installation of legion-wmi-power/$DKMS_VERSION." >&2
+		restart_ppd || true
+		return "$restore_rc"
+	fi
+	if [ -n "$restore_out" ]; then
+		printf '%s\n' "$restore_out"
+	fi
+
+	if dkms_skipped_for_running_kernel; then
+		report_skipped_module "not reloading the module"
+		return 0
+	fi
+	if ! module_installed; then
+		report_missing_module
+		restart_ppd || true
+		return 1
+	fi
+
+	load_rc=0
+	load_err="$(modprobe legion-wmi-power 2>&1)" || load_rc=$?
+	if [ "$load_rc" -eq 0 ] && ! module_loaded; then
+		load_rc=1
+		load_err="modprobe reported success but legion_wmi_power is not loaded"
+	fi
+	if [ "$load_rc" -ne 0 ]; then
+		report_load_failure "$load_err"
+		restart_ppd || true
+		return "$load_rc"
+	fi
+
+	restart_rc=0
+	restart_ppd || restart_rc=$?
+	return "$restart_rc"
 }
 
 postinst_action="$1"
@@ -89,13 +192,20 @@ case "$1" in
 		fi
 
 		load_rc=0
-		load_err="$(modprobe legion-wmi-power 2>&1)" || load_rc=$?
-		if [ "$load_rc" -eq 0 ] && ! module_loaded; then
+		if dkms_skipped_for_running_kernel; then
+			report_skipped_module "skipping module load"
+		elif ! module_installed; then
 			load_rc=1
-			load_err="modprobe reported success but legion_wmi_power is not loaded"
-		fi
-		if [ "$load_rc" -ne 0 ]; then
-			report_load_failure "$load_err"
+			report_missing_module
+		else
+			load_err="$(modprobe legion-wmi-power 2>&1)" || load_rc=$?
+			if [ "$load_rc" -eq 0 ] && ! module_loaded; then
+				load_rc=1
+				load_err="modprobe reported success but legion_wmi_power is not loaded"
+			fi
+			if [ "$load_rc" -ne 0 ]; then
+				report_load_failure "$load_err"
+			fi
 		fi
 
 		# Restart PPD only after the provider state is settled, including when
@@ -107,5 +217,11 @@ case "$1" in
 		if [ "$load_rc" -ne 0 ] || [ "$ppd_rc" -ne 0 ]; then
 			exit 1
 		fi
+		;;
+	abort-upgrade|abort-remove|abort-deconfigure)
+		# dpkg error unwind after a prerm failure or a failed deconfigure:
+		# prerm may already have unloaded the module and removed its DKMS
+		# registration, so restore the previous provider and PPD state.
+		restore_previous_provider || exit $?
 		;;
 esac

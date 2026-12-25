@@ -27,12 +27,16 @@ case "$1" in
 		unload_module
 		;;
 	failed-upgrade)
-		# The old prerm failed. Do not continue unpacking new files while the
-		# module is still loaded and possibly busy.
+		# The old prerm failed. Abort the upgrade so dpkg runs abort-upgrade
+		# and the old postinst restores the previous module, DKMS registration
+		# and PPD state. This includes failures after a successful unload,
+		# for example in the generated dh_dkms remove block.
 		if module_loaded; then
 			echo "ERROR: cannot continue the upgrade while legion-wmi-power is loaded." >&2
-			exit 1
+		else
+			echo "ERROR: the previous prerm failed during upgrade; aborting so the previous package can restore its module and provider." >&2
 		fi
+		exit 1
 		;;
 esac
 
