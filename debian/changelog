@@ -1,3 +1,11 @@
+legion-wmi-power (0.2.2) unstable; urgency=medium
+
+  * 0.2.2 (2026-12-25)
+  * Bug Fixes
+  * autoload the DKMS module after install and at boot (038ba48)
+
+ -- Dmitrii Safronov <dhameoelin@gmail.com>  Fri, 25 Dec 2026 19:52:03 +0000
+
 legion-wmi-power (0.2.1) unstable; urgency=medium
 
   * 0.2.1 (2026-12-25)
